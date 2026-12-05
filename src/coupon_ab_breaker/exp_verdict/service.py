@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from coupon_ab_breaker.arm_guardrail.service import ArmGuardrailService
 from coupon_ab_breaker.breaker_controller.service import BreakerControllerService
+from coupon_ab_breaker.cannibalization_watch.service import CannibalizationWatchService
 from coupon_ab_breaker.core.exp_store import ExperimentStore, load_policy
 from coupon_ab_breaker.cuped_estimator.service import CupedEstimatorService
 from coupon_ab_breaker.exp_verdict.contracts import ExperimentVerdict
@@ -32,6 +34,8 @@ class ExpVerdictService:
         srm_service: SRMWatchdogService | None = None,
         cuped_service: CupedEstimatorService | None = None,
         breaker_service: BreakerControllerService | None = None,
+        arm_guardrail_service: ArmGuardrailService | None = None,
+        cannibalization_service: CannibalizationWatchService | None = None,
     ) -> None:
         self._store = store
         self._policy = policy if policy is not None else load_policy()
@@ -41,6 +45,10 @@ class ExpVerdictService:
         self._srm = srm_service or SRMWatchdogService(store, self._policy)
         self._cuped = cuped_service or CupedEstimatorService(store, self._policy)
         self._breaker = breaker_service or BreakerControllerService(store, self._policy)
+        self._arm_guardrail = arm_guardrail_service or ArmGuardrailService(store, self._policy)
+        self._cannibalization = (
+            cannibalization_service or CannibalizationWatchService(store, self._policy)
+        )
 
     def evaluate_and_issue_verdict(
         self,
@@ -48,11 +56,13 @@ class ExpVerdictService:
         layer_id: str,
         experiment_id: str | None = None,
         auto_enforce_breaker: bool = True,
+        auto_enforce_arm_guardrail: bool = True,
+        include_cannibalization: bool = True,
         probe_user_ids: list[str] | None = None,
         probe_ts: int | None = None,
         persist_verdict: bool = True,
     ) -> ExperimentVerdict:
-        """Run SRM + PIT CUPED/IPS, enforce circuit breaker, probe post-trip routing, and reconcile."""
+        """Run SRM + PIT CUPED/IPS, per-arm guardrail, cannibalization watch, and reconcile."""
         layer = self._topology.get_layer(layer_id)
         if layer is None:
             raise KeyError(f"unknown layer_id: {layer_id}")
@@ -64,6 +74,16 @@ class ExpVerdictService:
         cuped_report = self._cuped.evaluate_layer_from_store(
             layer_id=layer_id, experiment_id=target_exp
         )
+
+        # Per-arm guardrail: Holm-adjusted single-arm stop without touching healthy arms or
+        # the control allocation ratio (TRAP-55, TRAP-56).
+        arm_report = self._arm_guardrail.evaluate_layer_from_store(
+            layer_id=layer_id, experiment_id=target_exp
+        )
+        if auto_enforce_arm_guardrail:
+            self._arm_guardrail.enforce_report(arm_report)
+        arm_guardrail_version = self._arm_guardrail.guardrail_version(layer_id)
+        stopped_variants = self._arm_guardrail.stopped_variants(layer_id)
 
         if auto_enforce_breaker:
             transition = self._breaker.evaluate_and_enforce(
@@ -86,12 +106,17 @@ class ExpVerdictService:
                 )
                 self._arbiter.assign_traffic(ctx, persist_receipt=True)
 
+        cannibalization_report = None
+        if include_cannibalization:
+            cannibalization_report = self._cannibalization.evaluate_domain(layer.domain_id)
+
         receipts = self._store.list_assignment_receipts(layer_id=layer_id)
         reconciliation = reconcile_layer_state(
             layer=layer,
             experiment_id=target_exp,
             breaker=breaker_snap,
             receipts=receipts,
+            stopped_variants=stopped_variants,
         )
         verdict = synthesize_verdict(
             layer=layer,
@@ -100,6 +125,9 @@ class ExpVerdictService:
             srm_report=srm_report,
             cuped_report=cuped_report,
             reconciliation=reconciliation,
+            arm_guardrail_report=arm_report,
+            arm_guardrail_version=arm_guardrail_version,
+            cannibalization_report=cannibalization_report,
         )
         if persist_verdict:
             self._store.save_verdict_ledger(verdict.to_dict())

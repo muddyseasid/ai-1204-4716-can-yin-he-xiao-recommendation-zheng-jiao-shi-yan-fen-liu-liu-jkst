@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-
 @dataclass(frozen=True)
 class ReconciliationAudit:
     """Cross-module consistency checks across topology, routing receipts, and breaker state."""
@@ -19,6 +18,7 @@ class ReconciliationAudit:
     latest_version_receipt_count: int
     stale_version_receipt_count: int
     open_breaker_violations: int
+    arm_stop_violations: int
     breaker_propagation_ok: bool
     reconciliation_ok: bool
     findings: tuple[str, ...]
@@ -34,6 +34,7 @@ class ReconciliationAudit:
             "latest_version_receipt_count": self.latest_version_receipt_count,
             "stale_version_receipt_count": self.stale_version_receipt_count,
             "open_breaker_violations": self.open_breaker_violations,
+            "arm_stop_violations": self.arm_stop_violations,
             "breaker_propagation_ok": self.breaker_propagation_ok,
             "reconciliation_ok": self.reconciliation_ok,
             "findings": list(self.findings),
@@ -63,6 +64,11 @@ class ExperimentVerdict:
     reconciliation: ReconciliationAudit
     audit_checksum: str
     summary: str
+    arm_guardrail_version: int = 0
+    stopped_arms: tuple[str, ...] = ()
+    arm_guardrail: dict[str, Any] | None = None
+    cannibalization_alert: bool = False
+    cannibalization: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -81,6 +87,11 @@ class ExperimentVerdict:
             "cuped_uplift": self.cuped_uplift,
             "ips_uplift": self.ips_uplift,
             "position_bias_delta": self.position_bias_delta,
+            "arm_guardrail_version": self.arm_guardrail_version,
+            "stopped_arms": list(self.stopped_arms),
+            "arm_guardrail": self.arm_guardrail,
+            "cannibalization_alert": self.cannibalization_alert,
+            "cannibalization": self.cannibalization,
             "reconciliation_ok": self.reconciliation_ok,
             "reconciliation": self.reconciliation.to_dict(),
             "audit_checksum": self.audit_checksum,

@@ -65,18 +65,25 @@ def chi2_critical_value(df: int) -> float:
 
 
 class VersionedRouteCache:
-    """Route cache that invalidates stale entries whenever topology_hash or breaker_version changes (TRAP-54)."""
+    """Route cache that invalidates stale entries whenever topology_hash, breaker_version,
+    or the per-arm guardrail version changes (TRAP-54, TRAP-58)."""
 
     def __init__(self) -> None:
-        self._layer_fingerprints: dict[str, tuple[str, int]] = {}
+        self._layer_fingerprints: dict[str, tuple[str, int, int]] = {}
         self._entries: dict[tuple[str, str], HashRouteDecision] = {}
         self._hits = 0
         self._misses = 0
         self._invalidations = 0
 
-    def sync_layer_fingerprint(self, layer_id: str, topology_hash: str, breaker_version: int) -> bool:
-        """Invalidate cached routes for layer_id if topology_hash or breaker_version changed."""
-        current = (topology_hash, breaker_version)
+    def sync_layer_fingerprint(
+        self,
+        layer_id: str,
+        topology_hash: str,
+        breaker_version: int,
+        arm_guardrail_version: int = 0,
+    ) -> bool:
+        """Invalidate cached routes for layer_id if topology, breaker, or arm guard changed."""
+        current = (topology_hash, breaker_version, arm_guardrail_version)
         previous = self._layer_fingerprints.get(layer_id)
         if previous is not None and previous != current:
             stale_keys = [k for k in self._entries if k[0] == layer_id]
@@ -94,11 +101,18 @@ class VersionedRouteCache:
         user_id: str,
         topology_hash: str,
         breaker_version: int,
+        arm_guardrail_version: int = 0,
     ) -> HashRouteDecision | None:
-        self.sync_layer_fingerprint(layer_id, topology_hash, breaker_version)
+        self.sync_layer_fingerprint(
+            layer_id, topology_hash, breaker_version, arm_guardrail_version
+        )
         cached = self._entries.get((layer_id, user_id))
         if cached is not None:
-            if cached.topology_hash == topology_hash and cached.breaker_version == breaker_version:
+            if (
+                cached.topology_hash == topology_hash
+                and cached.breaker_version == breaker_version
+                and cached.arm_guardrail_version == arm_guardrail_version
+            ):
                 self._hits += 1
                 return HashRouteDecision(
                     user_id=cached.user_id,
@@ -110,6 +124,8 @@ class VersionedRouteCache:
                     topology_hash=cached.topology_hash,
                     breaker_state=cached.breaker_state,
                     breaker_version=cached.breaker_version,
+                    arm_guardrail_version=cached.arm_guardrail_version,
+                    arm_guard_state=cached.arm_guard_state,
                     forced_control_fallback=cached.forced_control_fallback,
                     cache_hit=True,
                     reason_code=cached.reason_code,
@@ -123,6 +139,7 @@ class VersionedRouteCache:
         self._layer_fingerprints[decision.layer_id] = (
             decision.topology_hash,
             decision.breaker_version,
+            decision.arm_guardrail_version,
         )
         self._entries[(decision.layer_id, decision.user_id)] = decision
 

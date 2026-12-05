@@ -74,6 +74,16 @@ class MutexArbiterService:
                 matched_rule_type = winner.rule_type
                 variant_id = winner.target_variant
                 reason_code = "BLACKLIST_WITH_BREAKER_OPEN"
+        elif base_route.arm_guard_state == "STOPPED":
+            # Single-arm guardrail stop always wins over ordinary targeting overrides so a
+            # stopped arm can never leak traffic through a whitelist (TRAP-55).
+            forced_fallback = True
+            reason_code = "ARM_GUARDRAIL_STOP_FALLBACK"
+            if winner is not None and winner.rule_type == "BLACKLIST":
+                matched_rule_id = winner.rule_id
+                matched_rule_type = winner.rule_type
+                variant_id = winner.target_variant
+                reason_code = "BLACKLIST_WITH_ARM_STOP"
         elif winner is not None:
             matched_rule_id = winner.rule_id
             matched_rule_type = winner.rule_type
@@ -81,7 +91,7 @@ class MutexArbiterService:
             variant_id = winner.target_variant
             reason_code = f"RULE_OVERRIDE_{winner.rule_type}"
 
-        receipt_seed = f"{ctx.request_id}|{ctx.user_id}|{ctx.layer_id}|{base_route.topology_version}|{base_route.breaker_version}"
+        receipt_seed = f"{ctx.request_id}|{ctx.user_id}|{ctx.layer_id}|{base_route.topology_version}|{base_route.breaker_version}|{base_route.arm_guardrail_version}"
         receipt_id = "rcpt_" + hashlib.sha256(receipt_seed.encode("utf-8")).hexdigest()[:16]
 
         receipt = AssignmentReceipt(
@@ -96,6 +106,8 @@ class MutexArbiterService:
             topology_hash=base_route.topology_hash,
             breaker_state=base_route.breaker_state,
             breaker_version=base_route.breaker_version,
+            arm_guardrail_version=base_route.arm_guardrail_version,
+            arm_guard_state=base_route.arm_guard_state,
             forced_control_fallback=forced_fallback,
             matched_rule_id=matched_rule_id,
             matched_rule_type=matched_rule_type,

@@ -100,6 +100,8 @@ class AssignmentReceipt:
     matched_rule_type: str | None
     candidate_rule_ids: tuple[str, ...]
     reason_code: str
+    arm_guardrail_version: int = 0
+    arm_guard_state: str = "ACTIVE"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -114,6 +116,8 @@ class AssignmentReceipt:
             "topology_hash": self.topology_hash,
             "breaker_state": self.breaker_state,
             "breaker_version": self.breaker_version,
+            "arm_guardrail_version": self.arm_guardrail_version,
+            "arm_guard_state": self.arm_guard_state,
             "forced_control_fallback": self.forced_control_fallback,
             "matched_rule_id": self.matched_rule_id,
             "matched_rule_type": self.matched_rule_type,

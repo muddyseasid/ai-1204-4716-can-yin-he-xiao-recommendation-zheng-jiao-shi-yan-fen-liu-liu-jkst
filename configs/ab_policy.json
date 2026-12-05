@@ -15,5 +15,10 @@
     "MUTEX_DOMAIN": 40,
     "DEFAULT_TRAFFIC": 10
   },
-  "orthogonal_independence_alpha": 0.01
+  "orthogonal_independence_alpha": 0.01,
+  "arm_guardrail_alpha": 0.05,
+  "min_sample_per_arm": 50,
+  "cannibalization_alpha": 0.05,
+  "cannibalization_min_relative_drop": 0.03,
+  "cannibalization_min_sample_per_cohort": 50
 }

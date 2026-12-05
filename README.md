@@ -7,14 +7,16 @@
 ## 技术与架构特点
 
 - **零第三方依赖**：仅依赖 Python 3.11 标准库（`sqlite3`、`hashlib`、`decimal`、`math`、`http.server`、`argparse`、`unittest`），支持 Apple Silicon (arm64) 与 x86_64 容器秒级启动。
-- **7 个物理隔离业务子包**（严格 DAG，跨模块仅经 `__init__.py` / `contracts.py` / `service.py` 交互）：
+- **9 个物理隔离业务子包**（严格 DAG，跨模块仅经 `__init__.py` / `contracts.py` / `service.py` 交互）：
   1. `layer_topology`：正交层配置、最大余额法 10,000 桶精确守恒切分与乐观锁版本控制。
   2. `ortho_hasher`：独立层盐值 SHA-256 确定性分桶路由、版本指纹缓存自动失效与跨层正交卡方独立性检验。
   3. `mutex_arbiter`：黑名单/白名单/灰名单/互斥域规则顺序无关优先级裁决与 `[start, end)` 半开归因窗口。
   4. `srm_watchdog`：Pearson 卡方拟合优度与纯标准库正则化不完全伽马 p 值计算、零转化/空曝光安全除零保护。
   5. `cuped_estimator`：严格 `event_ts < experiment_start_ts` 的 Point-in-Time 协变量切片、Welford 单趟方差/协方差计算与 SNIPS 首屏展位倾向去偏。
-  6. `breaker_controller`：`CLOSED / OPEN / HALF_OPEN` 熔断状态机、乐观锁防陈旧覆盖与 SQLite WAL 即时状态写回。
+  6. `breaker_controller`：`CLOSED / OPEN / HALF_OPEN` 熔断状态机、乐观锁防陈旧覆盖与 SQLite WAL 即时状态写回（层级 SRM/整体故障）。
   7. `exp_verdict`：跨模块状态传播核验、分桶与回执对账及带 SHA-256 校验码的可复核裁决单。
+  8. `arm_guardrail`：同层多臂逐臂核销率 + SNIPS 位置去偏评估、单侧两比例 z 检验与 Holm–Bonferroni 多重检验校正；**单臂止损只切该臂、对照配比与健康臂保持原样**，层级熔断器不连坐。
+  9. `cannibalization_watch`：同 `domain_id` 跨层蚕食队列构建与两比例 z 检验，显著负向且超阈值时签发保护示警（只告警不自动停流）。
 
 ## 快速运行
 
@@ -32,6 +34,14 @@ PYTHONPATH=src python3 -m coupon_ab_breaker.cli demo
 
 # 零转化桶、空曝光分片、规则冲突与半开边界退化场景
 PYTHONPATH=src python3 -m coupon_ab_breaker.cli degraded
+
+# 同层多臂逐臂护栏（Holm 校正单臂止损，不连坐健康臂、不改对照配比）
+PYTHONPATH=src python3 -m coupon_ab_breaker.cli arm-guard --layer layer_multi_recall \
+  --seed-scenario sample_data/multi_arm_guardrail.json
+
+# 同业务域跨层蚕食保护示警
+PYTHONPATH=src python3 -m coupon_ab_breaker.cli cannibalization --domain domain_dining_home \
+  --seed-scenario sample_data/multi_arm_guardrail.json
 ```
 
 ### 3. 启动纯标准库 HTTP API 服务

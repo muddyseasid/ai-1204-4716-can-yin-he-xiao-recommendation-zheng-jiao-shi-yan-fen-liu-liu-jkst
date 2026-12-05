@@ -40,12 +40,19 @@ class OrthoHasherService:
         breaker = self._store.get_breaker_state(layer_id)
         breaker_state = str(breaker["state"])
         breaker_version = int(breaker["version"])
+        arm_guardrail_version = self._store.get_layer_arm_guardrail_version(layer_id)
+        stopped_variants = frozenset(
+            str(row["variant_id"])
+            for row in self._store.get_arm_guardrail_states(layer_id)
+            if str(row["state"]) == "STOPPED"
+        )
 
         cached = self._cache.get(
             layer_id=layer.layer_id,
             user_id=user_id,
             topology_hash=layer.topology_hash,
             breaker_version=breaker_version,
+            arm_guardrail_version=arm_guardrail_version,
         )
         if cached is not None:
             return cached
@@ -57,6 +64,7 @@ class OrthoHasherService:
             total_buckets=layer.total_buckets,
         )
         alloc = locate_allocation(layer, bucket_id)
+        arm_guard_state = "STOPPED" if alloc.variant_id in stopped_variants else "ACTIVE"
 
         if breaker_state == "OPEN":
             fallback_variant = str(
@@ -72,9 +80,31 @@ class OrthoHasherService:
                 topology_hash=layer.topology_hash,
                 breaker_state=breaker_state,
                 breaker_version=breaker_version,
+                arm_guardrail_version=arm_guardrail_version,
+                arm_guard_state=arm_guard_state,
                 forced_control_fallback=True,
                 cache_hit=False,
                 reason_code="CIRCUIT_BREAKER_OPEN",
+            )
+        elif arm_guard_state == "STOPPED":
+            # Single-arm stop: reroute ONLY this arm's bucket to the control variant.
+            # Control allocation ratio and every healthy arm remain untouched (TRAP-55).
+            fallback_variant = layer.control_variant_for(alloc.experiment_id)
+            decision = HashRouteDecision(
+                user_id=user_id,
+                layer_id=layer.layer_id,
+                experiment_id=alloc.experiment_id,
+                variant_id=fallback_variant,
+                bucket_id=bucket_id,
+                topology_version=layer.version,
+                topology_hash=layer.topology_hash,
+                breaker_state=breaker_state,
+                breaker_version=breaker_version,
+                arm_guardrail_version=arm_guardrail_version,
+                arm_guard_state="STOPPED",
+                forced_control_fallback=True,
+                cache_hit=False,
+                reason_code="ARM_GUARDRAIL_STOP_FALLBACK",
             )
         else:
             decision = HashRouteDecision(
@@ -87,6 +117,8 @@ class OrthoHasherService:
                 topology_hash=layer.topology_hash,
                 breaker_state=breaker_state,
                 breaker_version=breaker_version,
+                arm_guardrail_version=arm_guardrail_version,
+                arm_guard_state="ACTIVE",
                 forced_control_fallback=False,
                 cache_hit=False,
                 reason_code="HASH_BUCKET_ASSIGNED",

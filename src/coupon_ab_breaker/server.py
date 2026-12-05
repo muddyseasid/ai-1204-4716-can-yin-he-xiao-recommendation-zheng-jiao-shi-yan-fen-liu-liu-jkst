@@ -10,7 +10,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from coupon_ab_breaker.arm_guardrail import ArmGuardrailService
 from coupon_ab_breaker.breaker_controller import BreakerControllerService
+from coupon_ab_breaker.cannibalization_watch import CannibalizationWatchService
 from coupon_ab_breaker.core.exp_store import (
     ExperimentStore,
     OptimisticLockError,
@@ -34,6 +36,10 @@ API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/evaluate", "summary": "Evaluate SRM chi-square and PIT CUPED/IPS"},
     {"method": "GET", "path": "/api/breaker/<layer_id>", "summary": "Inspect circuit breaker snapshot"},
     {"method": "POST", "path": "/api/breaker/transition", "summary": "Transition breaker state with lock"},
+    {"method": "GET", "path": "/api/arm-guardrail/<layer_id>", "summary": "Inspect per-arm guardrail states"},
+    {"method": "POST", "path": "/api/arm-guardrail/evaluate", "summary": "Evaluate and persist Holm-adjusted single-arm stops"},
+    {"method": "POST", "path": "/api/arm-guardrail/reactivate", "summary": "Reactivate a stopped arm with optimistic lock"},
+    {"method": "POST", "path": "/api/cannibalization/evaluate", "summary": "Detect same-domain cross-layer cannibalization"},
     {"method": "POST", "path": "/api/verdict", "summary": "Enforce breaker and issue reconciled verdict"},
     {"method": "GET", "path": "/api/verdicts", "summary": "List persisted auditable verdict ledgers"},
 )
@@ -51,6 +57,8 @@ class AppContainer:
         self.srm = SRMWatchdogService(self.store, self.policy)
         self.cuped = CupedEstimatorService(self.store, self.policy)
         self.breaker = BreakerControllerService(self.store, self.policy)
+        self.arm_guardrail = ArmGuardrailService(self.store, self.policy)
+        self.cannibalization = CannibalizationWatchService(self.store, self.policy)
         self.verdict = ExpVerdictService(
             self.store,
             self.policy,
@@ -60,6 +68,8 @@ class AppContainer:
             self.srm,
             self.cuped,
             self.breaker,
+            self.arm_guardrail,
+            self.cannibalization,
         )
 
     def close(self) -> None:
@@ -167,12 +177,66 @@ def dispatch_request(
             )
             return HTTPStatus.OK, {"transition": decision.to_dict()}
 
+        if verb == "GET" and path.startswith("/api/arm-guardrail/"):
+            layer_id = path.split("/api/arm-guardrail/", 1)[1]
+            snapshots = container.arm_guardrail.list_snapshots(layer_id)
+            return HTTPStatus.OK, {
+                "layer_id": layer_id,
+                "guardrail_version": container.arm_guardrail.guardrail_version(layer_id),
+                "stopped_variants": sorted(container.arm_guardrail.stopped_variants(layer_id)),
+                "arms": [snap.to_dict() for snap in snapshots],
+            }
+
+        if verb == "POST" and path == "/api/arm-guardrail/evaluate":
+            payload = _parse_json_body(body_bytes)
+            report = container.arm_guardrail.evaluate_layer_from_store(
+                layer_id=str(payload["layer_id"]),
+                experiment_id=payload.get("experiment_id"),
+            )
+            enforced = []
+            if payload.get("enforce", True):
+                enforced = [
+                    snap.to_dict()
+                    for snap in container.arm_guardrail.enforce_report(report)
+                ]
+            return HTTPStatus.OK, {
+                "report": report.to_dict(),
+                "guardrail_version": container.arm_guardrail.guardrail_version(
+                    str(payload["layer_id"])
+                ),
+                "enforced_states": enforced,
+            }
+
+        if verb == "POST" and path == "/api/arm-guardrail/reactivate":
+            payload = _parse_json_body(body_bytes)
+            snapshot = container.arm_guardrail.reactivate_arm(
+                layer_id=str(payload["layer_id"]),
+                variant_id=str(payload["variant_id"]),
+                expected_version=int(payload["expected_version"]),
+                reason_detail=str(
+                    payload.get("reason_detail", "reactivation via HTTP API")
+                ),
+            )
+            return HTTPStatus.OK, {"arm": snapshot.to_dict()}
+
+        if verb == "POST" and path == "/api/cannibalization/evaluate":
+            payload = _parse_json_body(body_bytes)
+            domain_id = str(payload["domain_id"])
+            report = container.cannibalization.evaluate_domain(domain_id)
+            return HTTPStatus.OK, {"cannibalization": report.to_dict()}
+
         if verb == "POST" and path == "/api/verdict":
             payload = _parse_json_body(body_bytes)
             verdict = container.verdict.evaluate_and_issue_verdict(
                 layer_id=str(payload["layer_id"]),
                 experiment_id=payload.get("experiment_id"),
                 auto_enforce_breaker=bool(payload.get("auto_enforce_breaker", True)),
+                auto_enforce_arm_guardrail=bool(
+                    payload.get("auto_enforce_arm_guardrail", True)
+                ),
+                include_cannibalization=bool(
+                    payload.get("include_cannibalization", True)
+                ),
                 probe_user_ids=payload.get("probe_user_ids"),
                 probe_ts=payload.get("probe_ts"),
                 persist_verdict=bool(payload.get("persist_verdict", True)),

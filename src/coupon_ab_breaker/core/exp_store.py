@@ -29,6 +29,12 @@ DEFAULT_POLICY: dict[str, Any] = {
         "DEFAULT_TRAFFIC": 10,
     },
     "orthogonal_independence_alpha": 0.01,
+    # Per-arm guardrail (M8) and cross-layer cannibalization watch (M9).
+    "arm_guardrail_alpha": 0.05,
+    "min_sample_per_arm": 50,
+    "cannibalization_alpha": 0.05,
+    "cannibalization_min_relative_drop": 0.03,
+    "cannibalization_min_sample_per_cohort": 50,
 }
 
 
@@ -141,6 +147,24 @@ class ExperimentStore:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS arm_guardrail_states (
+                    layer_id TEXT NOT NULL,
+                    experiment_id TEXT NOT NULL,
+                    variant_id TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    reason_code TEXT NOT NULL,
+                    reason_detail TEXT NOT NULL,
+                    redemption_relative_uplift REAL,
+                    ips_relative_uplift REAL,
+                    raw_p_value REAL,
+                    adjusted_p_value REAL,
+                    effective_sample_size INTEGER NOT NULL DEFAULT 0,
+                    version INTEGER NOT NULL,
+                    stopped_at TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (layer_id, variant_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS targeting_rules (
                     rule_id TEXT PRIMARY KEY,
                     layer_id TEXT NOT NULL,
@@ -185,6 +209,8 @@ class ExperimentStore:
                     topology_hash TEXT NOT NULL,
                     breaker_state TEXT NOT NULL,
                     breaker_version INTEGER NOT NULL,
+                    arm_guardrail_version INTEGER NOT NULL DEFAULT 0,
+                    arm_guard_state TEXT NOT NULL DEFAULT 'ACTIVE',
                     forced_control_fallback INTEGER NOT NULL,
                     matched_rule_id TEXT,
                     reason_code TEXT NOT NULL,
@@ -193,6 +219,9 @@ class ExperimentStore:
 
                 CREATE INDEX IF NOT EXISTS idx_receipts_layer
                     ON assignment_receipts(layer_id, experiment_id);
+
+                CREATE INDEX IF NOT EXISTS idx_arm_guard_layer
+                    ON arm_guardrail_states(layer_id, experiment_id);
 
                 CREATE TABLE IF NOT EXISTS verdict_ledgers (
                     verdict_id TEXT PRIMARY KEY,
@@ -211,7 +240,25 @@ class ExperimentStore:
                 );
                 """
             )
+            self._migrate_legacy_schema()
             self._conn.commit()
+
+    def _migrate_legacy_schema(self) -> None:
+        """Add columns introduced after the first release without breaking existing DBs."""
+        receipt_cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(assignment_receipts)").fetchall()
+        }
+        if "arm_guardrail_version" not in receipt_cols:
+            self._conn.execute(
+                "ALTER TABLE assignment_receipts "
+                "ADD COLUMN arm_guardrail_version INTEGER NOT NULL DEFAULT 0"
+            )
+        if "arm_guard_state" not in receipt_cols:
+            self._conn.execute(
+                "ALTER TABLE assignment_receipts "
+                "ADD COLUMN arm_guard_state TEXT NOT NULL DEFAULT 'ACTIVE'"
+            )
 
     @property
     def db_path(self) -> str:
@@ -579,9 +626,9 @@ class ExperimentStore:
                 INSERT OR REPLACE INTO assignment_receipts (
                     receipt_id, request_id, user_id, layer_id, experiment_id,
                     variant_id, bucket_id, topology_version, topology_hash,
-                    breaker_state, breaker_version, forced_control_fallback,
-                    matched_rule_id, reason_code, assigned_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    breaker_state, breaker_version, arm_guardrail_version, arm_guard_state,
+                    forced_control_fallback, matched_rule_id, reason_code, assigned_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(receipt["receipt_id"]),
@@ -595,6 +642,8 @@ class ExperimentStore:
                     str(receipt["topology_hash"]),
                     str(receipt["breaker_state"]),
                     int(receipt["breaker_version"]),
+                    int(receipt.get("arm_guardrail_version", 0)),
+                    str(receipt.get("arm_guard_state", "ACTIVE")),
                     1 if receipt.get("forced_control_fallback") else 0,
                     receipt.get("matched_rule_id"),
                     str(receipt["reason_code"]),
@@ -627,6 +676,12 @@ class ExperimentStore:
                     "topology_hash": r["topology_hash"],
                     "breaker_state": r["breaker_state"],
                     "breaker_version": int(r["breaker_version"]),
+                    "arm_guardrail_version": int(r["arm_guardrail_version"])
+                    if "arm_guardrail_version" in r.keys()
+                    else 0,
+                    "arm_guard_state": str(r["arm_guard_state"])
+                    if "arm_guard_state" in r.keys()
+                    else "ACTIVE",
                     "forced_control_fallback": bool(r["forced_control_fallback"]),
                     "matched_rule_id": r["matched_rule_id"],
                     "reason_code": r["reason_code"],
@@ -634,6 +689,147 @@ class ExperimentStore:
                 }
                 for r in rows
             ]
+
+    def get_arm_guardrail_states(self, layer_id: str) -> list[dict[str, Any]]:
+        """Return every persisted per-arm guardrail row for a layer."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM arm_guardrail_states WHERE layer_id = ? "
+                "ORDER BY experiment_id ASC, variant_id ASC",
+                (layer_id,),
+            ).fetchall()
+            return [self._arm_guard_row_to_dict(r) for r in rows]
+
+    def get_arm_guardrail_state(self, layer_id: str, variant_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM arm_guardrail_states WHERE layer_id = ? AND variant_id = ?",
+                (layer_id, variant_id),
+            ).fetchone()
+            return self._arm_guard_row_to_dict(row) if row is not None else None
+
+    @staticmethod
+    def _arm_guard_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "layer_id": str(row["layer_id"]),
+            "experiment_id": str(row["experiment_id"]),
+            "variant_id": str(row["variant_id"]),
+            "state": str(row["state"]),
+            "reason_code": str(row["reason_code"]),
+            "reason_detail": str(row["reason_detail"]),
+            "redemption_relative_uplift": row["redemption_relative_uplift"],
+            "ips_relative_uplift": row["ips_relative_uplift"],
+            "raw_p_value": row["raw_p_value"],
+            "adjusted_p_value": row["adjusted_p_value"],
+            "effective_sample_size": int(row["effective_sample_size"]),
+            "version": int(row["version"]),
+            "stopped_at": row["stopped_at"],
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def save_arm_guardrail_state(
+        self,
+        *,
+        layer_id: str,
+        experiment_id: str,
+        variant_id: str,
+        state: str,
+        reason_code: str,
+        reason_detail: str,
+        redemption_relative_uplift: float | None,
+        ips_relative_uplift: float | None,
+        raw_p_value: float | None,
+        adjusted_p_value: float | None,
+        effective_sample_size: int,
+        expected_version: int,
+    ) -> dict[str, Any]:
+        """Persist one arm guardrail row with an explicit optimistic lock (TRAP-26)."""
+        now = utc_now_iso()
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT version, stopped_at FROM arm_guardrail_states "
+                "WHERE layer_id = ? AND variant_id = ?",
+                (layer_id, variant_id),
+            ).fetchone()
+            if existing is None:
+                if expected_version != 0:
+                    raise OptimisticLockError(
+                        "arm_guardrail", f"{layer_id}:{variant_id}", expected_version, 0
+                    )
+                new_version = 1
+                prev_stopped_at = None
+            else:
+                current_version = int(existing["version"])
+                if expected_version != current_version:
+                    raise OptimisticLockError(
+                        "arm_guardrail",
+                        f"{layer_id}:{variant_id}",
+                        expected_version,
+                        current_version,
+                    )
+                new_version = current_version + 1
+                prev_stopped_at = existing["stopped_at"]
+
+            stopped_at = now if state == "STOPPED" else prev_stopped_at
+            self._conn.execute(
+                """
+                INSERT INTO arm_guardrail_states (
+                    layer_id, experiment_id, variant_id, state, reason_code, reason_detail,
+                    redemption_relative_uplift, ips_relative_uplift, raw_p_value,
+                    adjusted_p_value, effective_sample_size, version, stopped_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(layer_id, variant_id) DO UPDATE SET
+                    experiment_id = excluded.experiment_id,
+                    state = excluded.state,
+                    reason_code = excluded.reason_code,
+                    reason_detail = excluded.reason_detail,
+                    redemption_relative_uplift = excluded.redemption_relative_uplift,
+                    ips_relative_uplift = excluded.ips_relative_uplift,
+                    raw_p_value = excluded.raw_p_value,
+                    adjusted_p_value = excluded.adjusted_p_value,
+                    effective_sample_size = excluded.effective_sample_size,
+                    version = excluded.version,
+                    stopped_at = excluded.stopped_at,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    layer_id,
+                    experiment_id,
+                    variant_id,
+                    state,
+                    reason_code,
+                    reason_detail,
+                    redemption_relative_uplift,
+                    ips_relative_uplift,
+                    raw_p_value,
+                    adjusted_p_value,
+                    int(effective_sample_size),
+                    new_version,
+                    stopped_at,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            saved = self._conn.execute(
+                "SELECT * FROM arm_guardrail_states WHERE layer_id = ? AND variant_id = ?",
+                (layer_id, variant_id),
+            ).fetchone()
+            return self._arm_guard_row_to_dict(saved)
+
+    def get_layer_arm_guardrail_version(self, layer_id: str) -> int:
+        """Monotonic layer-level guardrail fingerprint used for route-cache invalidation (TRAP-58)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS max_version, "
+                "COALESCE(SUM(CASE WHEN state = 'STOPPED' THEN 1 ELSE 0 END), 0) AS stopped_count "
+                "FROM arm_guardrail_states WHERE layer_id = ?",
+                (layer_id,),
+            ).fetchone()
+            max_version = int(row["max_version"] or 0)
+            stopped_count = int(row["stopped_count"] or 0)
+            # Encode both the latest write version and the set of stopped arms so a
+            # reactivation (version bump) also changes the fingerprint.
+            return max_version * 1000 + stopped_count
 
     def save_verdict_ledger(self, ledger: dict[str, Any]) -> None:
         with self._lock:

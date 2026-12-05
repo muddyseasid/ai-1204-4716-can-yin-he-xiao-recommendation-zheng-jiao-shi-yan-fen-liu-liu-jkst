@@ -9,8 +9,12 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
+from coupon_ab_breaker.arm_guardrail import ArmGuardrailService
 from coupon_ab_breaker.cli import main as cli_main
 from coupon_ab_breaker.core.exp_store import ExperimentStore
+from coupon_ab_breaker.layer_topology import LayerTopologyService
+from coupon_ab_breaker.mutex_arbiter import MutexArbiterService, TrafficContext
+from coupon_ab_breaker.ortho_hasher import OrthoHasherService
 from coupon_ab_breaker.server import AppContainer, dispatch_request
 
 
@@ -302,6 +306,180 @@ class TestEndToEnd(unittest.TestCase):
             r3 = json.loads(out3.getvalue())
             self.assertEqual(r3["variant_id"], "control")
             self.assertTrue(r3["forced_control_fallback"])
+
+
+class TestArmGuardrailAndCannibalizationE2E(unittest.TestCase):
+    """Verdict-entry acceptance for single-arm stops and cross-layer cannibalization."""
+
+    def setUp(self) -> None:
+        self.container = AppContainer(":memory:")
+        self.sample = (
+            Path(__file__).resolve().parents[1]
+            / "sample_data"
+            / "multi_arm_guardrail.json"
+        )
+        # Load the scenario through the CLI loader against the shared store.
+        from coupon_ab_breaker.cli import _load_scenario_into_store
+        from coupon_ab_breaker.core.exp_store import load_policy
+
+        self.meta = _load_scenario_into_store(
+            self.container.store, self.sample, load_policy()
+        )
+
+    def tearDown(self) -> None:
+        self.container.close()
+
+    def test_verdict_isolates_bad_arm_while_layer_breaker_stays_closed(self) -> None:
+        status, body = dispatch_request(
+            self.container,
+            "POST",
+            "/api/verdict",
+            json.dumps(
+                {
+                    "layer_id": "layer_multi_recall",
+                    "probe_user_ids": self.meta["probe_users"],
+                }
+            ).encode("utf-8"),
+        )
+        self.assertEqual(status, 200)
+        verdict = body["verdict"]
+        self.assertEqual(verdict["decision"], "ARM_STOP_ISOLATED_FALLBACK")
+        self.assertEqual(verdict["stopped_arms"], ["recall_v3_bad"])
+        self.assertEqual(verdict["breaker_state"], "CLOSED")
+        self.assertTrue(verdict["reconciliation_ok"])
+        self.assertEqual(verdict["reconciliation"]["arm_stop_violations"], 0)
+        self.assertEqual(
+            verdict["arm_guardrail"]["multiple_testing_method"], "HOLM_BONFERRONI"
+        )
+
+        # Probe receipts for users hashed onto the stopped arm must fall back to control.
+        receipts = self.container.store.list_assignment_receipts("layer_multi_recall")
+        stopped_probes = [r for r in receipts if r["arm_guard_state"] == "STOPPED"]
+        self.assertTrue(stopped_probes)
+        for receipt in stopped_probes:
+            self.assertEqual(receipt["variant_id"], "control")
+            self.assertTrue(receipt["forced_control_fallback"])
+
+        # Healthy arm still routes normally.
+        guard = ArmGuardrailService(self.container.store)
+        self.assertNotIn("recall_v2", guard.stopped_variants("layer_multi_recall"))
+
+    def test_arm_guardrail_http_endpoints_and_optimistic_reactivation(self) -> None:
+        st_eval, eval_body = dispatch_request(
+            self.container,
+            "POST",
+            "/api/arm-guardrail/evaluate",
+            json.dumps({"layer_id": "layer_multi_recall"}).encode("utf-8"),
+        )
+        self.assertEqual(st_eval, 200)
+        self.assertEqual(eval_body["report"]["stopped_variants"], ["recall_v3_bad"])
+
+        st_get, get_body = dispatch_request(
+            self.container, "GET", "/api/arm-guardrail/layer_multi_recall"
+        )
+        self.assertEqual(st_get, 200)
+        self.assertEqual(get_body["stopped_variants"], ["recall_v3_bad"])
+        bad_row = next(a for a in get_body["arms"] if a["variant_id"] == "recall_v3_bad")
+
+        # Stale reactivation version -> 409; correct version -> ACTIVE.
+        st_conflict, conflict = dispatch_request(
+            self.container,
+            "POST",
+            "/api/arm-guardrail/reactivate",
+            json.dumps(
+                {
+                    "layer_id": "layer_multi_recall",
+                    "variant_id": "recall_v3_bad",
+                    "expected_version": bad_row["version"] - 1,
+                }
+            ).encode("utf-8"),
+        )
+        self.assertEqual(st_conflict, 409)
+        self.assertEqual(conflict["code"], "OPTIMISTIC_LOCK_CONFLICT")
+
+        st_react, react = dispatch_request(
+            self.container,
+            "POST",
+            "/api/arm-guardrail/reactivate",
+            json.dumps(
+                {
+                    "layer_id": "layer_multi_recall",
+                    "variant_id": "recall_v3_bad",
+                    "expected_version": bad_row["version"],
+                }
+            ).encode("utf-8"),
+        )
+        self.assertEqual(st_react, 200)
+        self.assertEqual(react["arm"]["state"], "ACTIVE")
+
+    def test_cannibalization_endpoint_flags_same_domain_negative_impact(self) -> None:
+        # Assign users on the upstream multi-arm layer to build exposure cohorts.
+        topology = LayerTopologyService(self.container.store)
+        hasher = OrthoHasherService(self.container.store, topology)
+        arbiter = MutexArbiterService(self.container.store, hasher)
+        start = self.meta["experiment_start_ts"]
+        user_source: dict[str, str] = {}
+        for i in range(300):
+            uid = f"canni_diner_{i:04d}"
+            receipt = arbiter.assign_traffic(
+                TrafficContext(
+                    request_id=f"canni_req_{i}",
+                    user_id=uid,
+                    layer_id="layer_multi_recall",
+                    request_ts=start + 100,
+                )
+            )
+            user_source[uid] = receipt.variant_id
+
+        # Downstream events: control cohort redeems ~25%, exposed cohorts far less.
+        events = []
+        for idx, (uid, variant) in enumerate(sorted(user_source.items())):
+            redeemed = idx % 4 == 0 if variant == "control" else idx % 25 == 0
+            events.append(
+                {
+                    "event_id": f"ds_{idx}",
+                    "layer_id": "layer_rank_downstream",
+                    "experiment_id": "exp_rank_ds",
+                    "user_id": uid,
+                    "variant_id": "rank_v1" if variant != "control" else "control",
+                    "event_ts": start + 600 + idx,
+                    "impression_ts": start + 500 + idx,
+                    "redeemed": redeemed,
+                    "gmv_cents": 1000.0 if redeemed else 0.0,
+                    "slot_position": 1,
+                    "propensity": 0.8,
+                }
+            )
+        self.container.store.append_redemption_events(events)
+
+        st, body = dispatch_request(
+            self.container,
+            "POST",
+            "/api/cannibalization/evaluate",
+            json.dumps({"domain_id": "domain_dining_home"}).encode("utf-8"),
+        )
+        self.assertEqual(st, 200)
+        report = body["cannibalization"]
+        self.assertTrue(report["has_protection_alert"])
+        flagged = [a for a in report["alerts"] if a["alert"]]
+        self.assertTrue(
+            any(a["source_variant_id"] == "recall_v3_bad" for a in flagged)
+        )
+
+        # The verdict for the downstream layer carries the protection alert marker.
+        st_v, v_body = dispatch_request(
+            self.container,
+            "POST",
+            "/api/verdict",
+            json.dumps(
+                {
+                    "layer_id": "layer_rank_downstream",
+                    "include_cannibalization": True,
+                }
+            ).encode("utf-8"),
+        )
+        self.assertEqual(st_v, 200)
+        self.assertTrue(v_body["verdict"]["cannibalization_alert"])
 
 
 if __name__ == "__main__":

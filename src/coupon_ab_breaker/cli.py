@@ -9,7 +9,9 @@ import sys
 from pathlib import Path
 from typing import Any, Sequence
 
+from coupon_ab_breaker.arm_guardrail import ArmGuardrailService
 from coupon_ab_breaker.breaker_controller import BreakerControllerService
+from coupon_ab_breaker.cannibalization_watch import CannibalizationWatchService
 from coupon_ab_breaker.core.exp_store import ExperimentStore, load_policy
 from coupon_ab_breaker.cuped_estimator import CupedEstimatorService
 from coupon_ab_breaker.exp_verdict import ExpVerdictService
@@ -55,6 +57,7 @@ def run_demo(db_path: str = ":memory:") -> dict[str, Any]:
         base_meta = _load_scenario_into_store(store, sample_dir / "baseline_ortho_exp.json", policy)
         srm_meta = _load_scenario_into_store(store, sample_dir / "srm_breaker_trip.json", policy)
         ips_meta = _load_scenario_into_store(store, sample_dir / "ips_position_bias_case.json", policy)
+        arm_meta = _load_scenario_into_store(store, sample_dir / "multi_arm_guardrail.json", policy)
 
         topology = LayerTopologyService(store, policy)
         hasher = OrthoHasherService(store, topology)
@@ -62,8 +65,11 @@ def run_demo(db_path: str = ":memory:") -> dict[str, Any]:
         srm_svc = SRMWatchdogService(store, policy)
         cuped_svc = CupedEstimatorService(store, policy)
         breaker_svc = BreakerControllerService(store, policy)
+        arm_svc = ArmGuardrailService(store, policy)
+        canni_svc = CannibalizationWatchService(store, policy)
         verdict_svc = ExpVerdictService(
-            store, policy, topology, hasher, arbiter, srm_svc, cuped_svc, breaker_svc
+            store, policy, topology, hasher, arbiter, srm_svc, cuped_svc, breaker_svc,
+            arm_svc, canni_svc,
         )
 
         ortho_audit = hasher.audit_orthogonality(
@@ -89,6 +95,12 @@ def run_demo(db_path: str = ":memory:") -> dict[str, Any]:
             probe_user_ids=ips_meta["probe_users"],
             probe_ts=ips_meta["experiment_start_ts"] + 3600,
         )
+        arm_verdict = verdict_svc.evaluate_and_issue_verdict(
+            layer_id="layer_multi_recall",
+            auto_enforce_breaker=True,
+            probe_user_ids=arm_meta["probe_users"],
+            probe_ts=arm_meta["experiment_start_ts"] + 3600,
+        )
 
         return {
             "mode": "demo",
@@ -98,6 +110,7 @@ def run_demo(db_path: str = ":memory:") -> dict[str, Any]:
                 "baseline_rank": base_verdict.to_dict(),
                 "srm_breaker_trip": srm_verdict.to_dict(),
                 "ips_position_bias": ips_verdict.to_dict(),
+                "multi_arm_guardrail": arm_verdict.to_dict(),
             },
             "cache_stats": hasher.cache_stats().to_dict(),
         }
@@ -196,6 +209,21 @@ def build_parser() -> argparse.ArgumentParser:
     verdict_p.add_argument("--seed-scenario", default="", help="Optional scenario JSON to preload")
     verdict_p.add_argument("--no-enforce", action="store_true")
 
+    arm_p = sub.add_parser("arm-guard", help="Evaluate Holm-adjusted per-arm guardrail stops")
+    arm_p.add_argument("--layer", required=True, help="Target layer_id")
+    arm_p.add_argument("--seed-scenario", default="", help="Optional scenario JSON to preload")
+    arm_p.add_argument("--no-enforce", action="store_true", help="Report only, do not persist stops")
+
+    reactivate_p = sub.add_parser("reactivate-arm", help="Reactivate a STOPPED arm with optimistic lock")
+    reactivate_p.add_argument("--layer", required=True, help="Target layer_id")
+    reactivate_p.add_argument("--variant", required=True, help="Stopped variant_id to reactivate")
+    reactivate_p.add_argument("--expected-version", type=int, required=True)
+    reactivate_p.add_argument("--detail", default="manual arm reactivation via CLI")
+
+    canni_p = sub.add_parser("cannibalization", help="Evaluate same-domain cross-layer cannibalization")
+    canni_p.add_argument("--domain", required=True, help="Business domain_id to monitor")
+    canni_p.add_argument("--seed-scenario", default="", help="Optional scenario JSON to preload")
+
     return parser
 
 
@@ -261,6 +289,42 @@ def main(argv: Sequence[str] | None = None) -> int:
                 auto_enforce_breaker=not args.no_enforce,
             )
             print(json.dumps(verdict.to_dict(), ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "arm-guard":
+            arm_svc = ArmGuardrailService(store, policy)
+            report = arm_svc.evaluate_layer_from_store(layer_id=args.layer)
+            enforced = []
+            if not args.no_enforce:
+                enforced = [snap.to_dict() for snap in arm_svc.enforce_report(report)]
+            print(
+                json.dumps(
+                    {
+                        "report": report.to_dict(),
+                        "guardrail_version": arm_svc.guardrail_version(args.layer),
+                        "enforced_states": enforced,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+
+        if args.command == "reactivate-arm":
+            arm_svc = ArmGuardrailService(store, policy)
+            snapshot = arm_svc.reactivate_arm(
+                layer_id=args.layer,
+                variant_id=args.variant,
+                expected_version=args.expected_version,
+                reason_detail=args.detail,
+            )
+            print(json.dumps(snapshot.to_dict(), ensure_ascii=False, indent=2))
+            return 0
+
+        if args.command == "cannibalization":
+            canni_svc = CannibalizationWatchService(store, policy)
+            report = canni_svc.evaluate_domain(args.domain)
+            print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
             return 0
 
         return 1

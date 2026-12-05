@@ -22,8 +22,10 @@ def reconcile_layer_state(
     experiment_id: str,
     breaker: BreakerSnapshot,
     receipts: Iterable[dict[str, Any]],
+    stopped_variants: frozenset[str] | None = None,
 ) -> ReconciliationAudit:
-    """Audit bucket conservation, version alignment, and OPEN-breaker control fallback."""
+    """Audit bucket conservation, version alignment, OPEN-breaker and arm-stop fallback."""
+    stopped_variants = stopped_variants or frozenset()
     findings: list[str] = []
     bucket_total = sum(alloc.bucket_count for alloc in layer.allocations)
     sorted_allocs = sorted(layer.allocations, key=lambda a: (a.start_bucket, a.end_bucket))
@@ -49,6 +51,8 @@ def reconcile_layer_state(
     latest_count = 0
     stale_count = 0
     open_violations = 0
+    arm_stop_violations = 0
+    control_variant = layer.control_variant_for(experiment_id)
 
     for rcpt in receipt_list:
         rcpt_topo_v = int(rcpt.get("topology_version", 0))
@@ -57,6 +61,7 @@ def reconcile_layer_state(
         rcpt_brk_s = str(rcpt.get("breaker_state", "CLOSED"))
         rcpt_var = str(rcpt.get("variant_id", ""))
         rcpt_fallback = bool(rcpt.get("forced_control_fallback", False))
+        rcpt_arm_state = str(rcpt.get("arm_guard_state", "ACTIVE"))
 
         if rcpt_topo_v == layer.version and rcpt_topo_h == layer.topology_hash:
             latest_count += 1
@@ -76,7 +81,31 @@ def reconcile_layer_state(
                 f"historical OPEN receipt {rcpt.get('receipt_id')} routed to {rcpt_var}"
             )
 
-    breaker_propagation_ok = open_violations == 0
+        # Single-arm stop propagation: a receipt recorded while an arm is STOPPED must have
+        # been rerouted to the control variant with the fallback flag set (TRAP-55).
+        if rcpt_arm_state == "STOPPED" and (
+            rcpt_var != control_variant or not rcpt_fallback
+        ):
+            arm_stop_violations += 1
+            findings.append(
+                f"arm guardrail propagation violation on receipt {rcpt.get('receipt_id')}: "
+                f"stopped arm must fall back to {control_variant}, got variant={rcpt_var}"
+            )
+
+    for stopped in sorted(stopped_variants):
+        leaked = [
+            rcpt
+            for rcpt in receipt_list
+            if str(rcpt.get("variant_id", "")) == stopped
+            and int(rcpt.get("arm_guardrail_version", 0)) > 0
+        ]
+        if leaked:
+            arm_stop_violations += len(leaked)
+            findings.append(
+                f"stopped arm {stopped} still appears on {len(leaked)} post-stop receipts"
+            )
+
+    breaker_propagation_ok = open_violations == 0 and arm_stop_violations == 0
     reconciliation_ok = bucket_conservation_ok and breaker_propagation_ok
 
     return ReconciliationAudit(
@@ -89,6 +118,7 @@ def reconcile_layer_state(
         latest_version_receipt_count=latest_count,
         stale_version_receipt_count=stale_count,
         open_breaker_violations=open_violations,
+        arm_stop_violations=arm_stop_violations,
         breaker_propagation_ok=breaker_propagation_ok,
         reconciliation_ok=reconciliation_ok,
         findings=tuple(findings),
@@ -103,8 +133,20 @@ def synthesize_verdict(
     srm_report: SRMReport,
     cuped_report: CupedEstimateReport,
     reconciliation: ReconciliationAudit,
+    arm_guardrail_report: Any | None = None,
+    arm_guardrail_version: int = 0,
+    cannibalization_report: Any | None = None,
 ) -> ExperimentVerdict:
-    """Combine SRM, CUPED/IPS, breaker state, and reconciliation into an auditable verdict."""
+    """Combine SRM, CUPED/IPS, per-arm guardrail, cannibalization, and reconciliation."""
+    stopped_arms = (
+        tuple(arm_guardrail_report.stopped_variants)
+        if arm_guardrail_report is not None
+        else ()
+    )
+    canni_alert = bool(
+        cannibalization_report is not None and cannibalization_report.has_protection_alert
+    )
+
     if not reconciliation.reconciliation_ok:
         decision = "AUDIT_RECONCILIATION_FAILED"
         summary = (
@@ -116,6 +158,24 @@ def synthesize_verdict(
         summary = (
             f"Traffic routed back to {breaker.fallback_variant} due to {breaker.reason_code} "
             f"(SRM={srm_report.status_code}, p={srm_report.p_value:.6g})"
+        )
+    elif stopped_arms:
+        decision = "ARM_STOP_ISOLATED_FALLBACK"
+        summary = (
+            f"Single-arm stop isolated to {list(stopped_arms)} with control allocation and "
+            f"healthy arms unchanged; Holm-adjusted guardrail tripped via per-arm "
+            f"redemption/SNIPS degradation"
+        )
+    elif canni_alert:
+        decision = "CROSS_LAYER_CANNIBALIZATION_PROTECT"
+        flagged = [
+            f"{a.source_layer_id}->{a.impacted_layer_id}:{a.source_variant_id}"
+            for a in cannibalization_report.alerts
+            if a.alert
+        ]
+        summary = (
+            "Significant negative same-domain cross-layer cannibalization protection alert: "
+            + ", ".join(flagged[:3])
         )
     elif srm_report.status_code in {"EMPTY_TRAFFIC", "INSUFFICIENT_SAMPLE"} or (
         cuped_report.cuped_status == "EMPTY_VARIANT_GROUP"
@@ -140,7 +200,8 @@ def synthesize_verdict(
 
     verdict_seed = (
         f"{layer.layer_id}|{experiment_id}|{layer.version}|{layer.topology_hash}|"
-        f"{breaker.version}|{breaker.state}|{decision}"
+        f"{breaker.version}|{breaker.state}|{arm_guardrail_version}|{','.join(stopped_arms)}|"
+        f"{int(canni_alert)}|{decision}"
     )
     verdict_id = "vrd_" + hashlib.sha256(verdict_seed.encode("utf-8")).hexdigest()[:16]
 
@@ -152,6 +213,9 @@ def synthesize_verdict(
         "topology_hash": layer.topology_hash,
         "breaker_version": breaker.version,
         "breaker_state": breaker.state,
+        "arm_guardrail_version": arm_guardrail_version,
+        "stopped_arms": list(stopped_arms),
+        "cannibalization_alert": canni_alert,
         "decision": decision,
         "srm_status": srm_report.status_code,
         "cuped_uplift": cuped_report.cuped_uplift,
@@ -182,4 +246,11 @@ def synthesize_verdict(
         reconciliation=reconciliation,
         audit_checksum=audit_checksum,
         summary=summary,
+        arm_guardrail_version=arm_guardrail_version,
+        stopped_arms=stopped_arms,
+        arm_guardrail=arm_guardrail_report.to_dict() if arm_guardrail_report is not None else None,
+        cannibalization_alert=canni_alert,
+        cannibalization=cannibalization_report.to_dict()
+        if cannibalization_report is not None
+        else None,
     )

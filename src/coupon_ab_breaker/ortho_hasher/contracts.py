@@ -19,6 +19,8 @@ class HashRouteDecision:
     topology_hash: str
     breaker_state: str
     breaker_version: int
+    arm_guardrail_version: int
+    arm_guard_state: str
     forced_control_fallback: bool
     cache_hit: bool
     reason_code: str
@@ -34,6 +36,8 @@ class HashRouteDecision:
             "topology_hash": self.topology_hash,
             "breaker_state": self.breaker_state,
             "breaker_version": self.breaker_version,
+            "arm_guardrail_version": self.arm_guardrail_version,
+            "arm_guard_state": self.arm_guard_state,
             "forced_control_fallback": self.forced_control_fallback,
             "cache_hit": self.cache_hit,
             "reason_code": self.reason_code,
